@@ -13,7 +13,7 @@ simple moderation, with settings saved per server.
 ## Setup
 1. Install Python 3 and run `pip install discord.py python-dotenv`
 2. Create a bot in the Discord Developer Portal and copy its token
-3. Copy `.env.example` to `.env` and put your token in it
+3. Copy `example.env` to `.env` and put your token in it
 4. Invite the bot with the `bot` and `applications.commands` scopes and the
    Manage Channels permission
 5. Run `python Main.py`
