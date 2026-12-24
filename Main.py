@@ -1,15 +1,12 @@
-Remove-Item -Recurse -Force .git
-Remove-Item -Recurse -Force .gitRemove-Item -Recurse -Force .gitRemove-Item -Recurse -Force .gitimport os
+import os
 import random
 import discord
-import json
 import time
 from collections import defaultdict, deque
 from discord import app_commands
 from dotenv import load_dotenv
 import sqlite3
 
-DATA_FILE = "tickets.json"
 DB_FILE = "bot.db"
 
 load_dotenv()
@@ -26,12 +23,19 @@ def db_init():
     conn = sqlite3.connect(DB_FILE)
     cur = conn.cursor()
 
-    cur.execute("""
+    cur.executescript("""
         CREATE TABLE IF NOT EXISTS settings (
             guild_id INTEGER PRIMARY KEY,
             staff_role_id INTEGER,
             manager_role_id INTEGER
-        )
+        );
+        
+        CREATE TABLE IF NOT EXISTS tickets (
+            owner_id INTEGER NOT NULL,
+            guild_id INTEGER NOT NULL,
+            channel_id INTEGER NOT NULL UNIQUE,
+            PRIMARY KEY (guild_id, owner_id)
+        );
     """)
 
     conn.commit()
@@ -54,6 +58,21 @@ def get_manager_role(guild_id):
     row = cur.fetchone()
     conn.close()
     return row[0] if row else None
+
+def has_ticket(interaction):
+    conn = sqlite3.connect(DB_FILE)
+    cur = conn.cursor()
+
+    user_id = interaction.user.id
+
+    cur.execute("SELECT owner_id FROM tickets WHERE owner_id = ? AND guild_id = ?", (user_id, interaction.guild.id))
+    row = cur.fetchone()
+    conn.close()
+    if row:
+        return True
+    else:
+        return False
+
 
 def is_staff(interaction):
     if interaction.guild is None:
@@ -91,17 +110,14 @@ def is_manager(interaction):
         for role in interaction.user.roles
     )
 
-def load_data():
-    try:
-        with open(DATA_FILE, "r") as file:
-            return json.load(file)
-    except FileNotFoundError:
-        return {"users": {}}
+def delete_ticket(guild_id, channel_id):
+    conn = sqlite3.connect(DB_FILE)
+    cur = conn.cursor()
 
+    cur.execute("DELETE FROM tickets WHERE guild_id = ? AND channel_id = ?", (guild_id ,channel_id))
 
-def save_data(data):
-    with open(DATA_FILE, "w") as file:
-        json.dump(data, file, indent=4)
+    conn.commit()
+    conn.close()
 
 @tree.command(name="staff", description="Change staff role id")
 async def staff(interaction: discord.Interaction, role: discord.Role):
@@ -190,21 +206,20 @@ async def ticket(interaction: discord.Interaction):
         )
         return
 
-    data = load_data()
+    if has_ticket(interaction):
+        conn = sqlite3.connect(DB_FILE)
+        cur = conn.cursor()
 
-    user_id = str(interaction.user.id)
-
-    if user_id in data["users"]:
-        channelid = data["users"][user_id]["ticketID"]
-        channel = guild.get_channel(channelid)
-        if channel is not None:
-            await interaction.response.send_message(
-                "You already have an active ticket.",
-                ephemeral=True
-            )
-            return
-        else:
-            data["users"].pop(user_id)
+        cur.execute("SELECT channel_id FROM tickets WHERE guild_id = ? AND owner_id = ?", (guild.id, interaction.user.id))
+        row = cur.fetchone()
+        conn.close()
+        if row:
+            channel_id = row[0]
+            channel = guild.get_channel(channel_id)
+            if channel is not None:
+                await interaction.response.send_message(f"You already have an active ticket.", ephemeral=True)
+                return
+            delete_ticket(guild.id, channel_id)
 
     overwrites = {
         guild.default_role: discord.PermissionOverwrite(view_channel=False),
@@ -229,11 +244,13 @@ async def ticket(interaction: discord.Interaction):
         overwrites=overwrites
     )
 
-    data["users"][user_id] = {
-        "ticketID": channel.id
-    }
+    conn = sqlite3.connect(DB_FILE)
+    cur = conn.cursor()
 
-    save_data(data)
+    cur.execute("INSERT INTO tickets (guild_id, owner_id, channel_id) VALUES (?, ?, ?) ", (interaction.guild.id, interaction.user.id, channel.id))
+
+    conn.commit()
+    conn.close()
 
     await interaction.response.send_message(
         f"Ticket created: {channel.mention}",
@@ -250,38 +267,41 @@ async def close(interaction: discord.Interaction):
         )
         return
 
-    data = load_data()
-
-    channel = interaction.channel
+    interaction_channel_id = interaction.channel.id
 
     owner_id = None
-    for uid, info in data["users"].items():
-        if info["ticketID"] == channel.id:
-            owner_id = uid
-            break
+    user_id = interaction.user.id
+
+    conn = sqlite3.connect(DB_FILE)
+    cur = conn.cursor()
+
+    cur.execute("SELECT owner_id FROM tickets WHERE guild_id = ? AND channel_id = ?", (guild.id, interaction_channel_id))
+    row = cur.fetchone()
+    owner_id = row[0] if row else None
+
+    conn.close()
 
     if owner_id is None:
-        await interaction.response.send_message(
-            "This isn't a ticket channel.",
-            ephemeral=True
-        )
+        await interaction.response.send_message("This isn't a ticket channel.", ephemeral=True)
         return
 
-    if str(interaction.user.id) != owner_id and not is_staff(interaction):
-        await interaction.response.send_message(
-            "Only staff or the ticket owner can close this ticket.",
-            ephemeral=True
-        )
+    if user_id != owner_id and not is_staff(interaction):
+        await interaction.response.send_message("Only the ticket owner or staff can close this ticket.", ephemeral=True)
         return
 
+    channel = interaction.channel
     await interaction.response.send_message(
-        "Ticket closed!",
+        "Closing the ticket..",
         ephemeral=True
     )
-    await channel.delete(reason=f"Ticket closed by {interaction.user}")
 
-    data["users"].pop(owner_id)
-    save_data(data)
+    try:
+        await channel.delete(reason=f"Ticket closed by {interaction.user}")
+    except discord.Forbidden:
+        await interaction.followup.send("I don't have permission to delete this channel.", ephemeral=True)
+        return
+
+    delete_ticket(guild.id, interaction_channel_id)
 
 @client.event
 async def on_message(message: discord.Message):
